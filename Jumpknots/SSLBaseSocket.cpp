@@ -37,6 +37,7 @@ bool Jumpknots::SSLBaseSocket::connect() {
 }
 
 bool Jumpknots::SSLBaseSocket::disconnect() {
+   LockableScope scope(&sslLock);
    if (this->ssl != NULL) {
       SSL_free(this->ssl);
 
@@ -59,7 +60,10 @@ bool Jumpknots::SSLBaseSocket::send(const String *sData, CommReturnData *errData
          while (!isReadyToSend()) {
             GFMillisleep(1);
          }
-         iStatus = SSL_write(this->ssl, sData->getPointer(p), iSplit);
+         {
+            LockableScope scope(&sslLock);
+            iStatus = SSL_write(this->ssl, sData->getPointer(p), iSplit);
+         }
          if (iStatus == -1) {
             return false;
          }
@@ -70,14 +74,20 @@ bool Jumpknots::SSLBaseSocket::send(const String *sData, CommReturnData *errData
       while (!isReadyToSend()) {
          GFMillisleep(1);
       }
-      iStatus = SSL_write(this->ssl, sData->getPointer(p), iLen - p);
+      {
+         LockableScope scope(&sslLock);
+         iStatus = SSL_write(this->ssl, sData->getPointer(p), iLen - p);
+      }
 
    }
    else {
       while (!isReadyToSend()) {
          GFMillisleep(1);
       }
-      iStatus = SSL_write(this->ssl, sData->getValue(), sData->getLength());
+      {
+         LockableScope scope(&sslLock);
+         iStatus = SSL_write(this->ssl, sData->getValue(), sData->getLength());
+      }
    }
 
    return (iStatus != -1);
@@ -86,18 +96,28 @@ bool Jumpknots::SSLBaseSocket::send(const String *sData, CommReturnData *errData
 bool Jumpknots::SSLBaseSocket::receive(String *sData, CommReturnData *errData) {
    int iStatus = -1;
    bool bIsOk = true;
+   LockableScope scope(&sslLock);
+   if (this->ssl == NULL) {
+      sData->setLength(0);
+      return false;	// disconnected meanwhile
+   }
 
-   timeval tSelectTimeout;
+   // what OpenSSL holds already comes first: the socket may have nothing
+   // more to read for it
+   if (SSL_pending(this->ssl) > 0) {
+      iStatus = 1;
+   } else {
+      timeval tSelectTimeout;
+      fd_set fdr;
+      FD_ZERO(&fdr);
+      FD_SET(iSocketId, &fdr);
 
-   fd_set fdr;
-   FD_ZERO(&fdr);
-   FD_SET(iSocketId, &fdr);
-
-   // iSocketId + 1 zorgt ervoor dat de range van 0..iSocketId nagelopen wordt
-   // indien laatste parameter NULL is, blocked deze functie tot er iets te lezen is
-   tSelectTimeout.tv_sec = 0;
-   tSelectTimeout.tv_usec = 0;
-   iStatus = select(iSocketId + 1, &fdr, NULL, NULL, &tSelectTimeout);
+      // iSocketId + 1 zorgt ervoor dat de range van 0..iSocketId nagelopen wordt
+      // indien laatste parameter NULL is, blocked deze functie tot er iets te lezen is
+      tSelectTimeout.tv_sec = 0;
+      tSelectTimeout.tv_usec = 0;
+      iStatus = select(iSocketId + 1, &fdr, NULL, NULL, &tSelectTimeout);
+   }
 
    if (iStatus == -1) {
       bIsOk = false;
@@ -105,14 +125,10 @@ bool Jumpknots::SSLBaseSocket::receive(String *sData, CommReturnData *errData) {
    }
    else if (iStatus > 0) {
       iStatus = SSL_read(this->ssl, sData->getValue(), sData->getSize() - 1);
-
-      if (iStatus == -1) {
-         // er is een fout opgetreden, errno is de fout
-         bIsOk = false;
-         iStatus = 0;
-      }
-      else if (iStatus == 0) {
-         bIsOk = false;
+      if (iStatus <= 0) {
+         // a record only partly there (the socket isn't blocking): nothing yet
+         int iError = SSL_get_error(this->ssl, iStatus);
+         bIsOk = (iError == SSL_ERROR_WANT_READ || iError == SSL_ERROR_WANT_WRITE);
          iStatus = 0;
       }
    }

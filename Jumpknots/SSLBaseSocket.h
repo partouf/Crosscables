@@ -3,6 +3,7 @@
 #define __JKBASESOCKET_H_
 
 #include <Groundfloor/Atoms/Defines.h>
+#include <Groundfloor/Atoms/Lockable.h>
 #include <Groundfloor/Molecules/String.h>
 #include <Jumpropes/BaseSocket.h>
 
@@ -23,6 +24,11 @@ namespace Jumpknots {
       SSL_CTX *ctx;
       SSL *ssl;
       bool bIsSlave;
+      // An SSL object may not be used by two threads at once (a
+      // ThreadedConnection receives while another thread sends; with TLS 1.3
+      // the server's session tickets arrive right after the handshake, so
+      // the two overlap): held around every use of ssl
+      Lockable sslLock;
 
    public:
       SSLBaseSocket();
